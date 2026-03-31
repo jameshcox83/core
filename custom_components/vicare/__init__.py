@@ -1,186 +1,189 @@
 """The ViCare integration."""
+
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
 import logging
 import os
 
-from PyViCare.PyViCare import PyViCare
-from PyViCare.PyViCareDevice import Device
+from PyViCare.PyViCareDeviceConfig import PyViCareDeviceConfig
 from PyViCare.PyViCareUtils import (
-    PyViCareInternalServerError,
+    PyViCareInvalidConfigurationError,
     PyViCareInvalidCredentialsError,
-    PyViCareRateLimitError,
 )
-import requests
 
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_CLIENT_ID, CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers import entity_registry as er
+from homeassistant.components.climate import DOMAIN as CLIMATE_DOMAIN
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.storage import STORAGE_DIR
 
 from .const import (
-    CONF_PREMIUM,
-    DEFAULT_SCAN_INTERVAL,
+    DEFAULT_CACHE_DURATION,
     DOMAIN,
     PLATFORMS,
-    VICARE_DEVICE_CONFIG,
+    UNSUPPORTED_DEVICES,
+    VICARE_TOKEN_FILENAME,
 )
-from .helpers import get_unique_device_id
+from .types import ViCareConfigEntry, ViCareData, ViCareDevice
+from .utils import get_device_serial, login
 
 _LOGGER = logging.getLogger(__name__)
-_TOKEN_FILENAME = "vicare_token.save"
-
-@dataclass()
-class ViCareRequiredKeysMixin:
-    """Mixin for required keys."""
-
-    value_getter: Callable[[Device], bool]
-
-@dataclass()
-class ViCareToggleKeysMixin:
-    """Mixin for enable/disable callables for toggle."""
-    enabler: Callable[[Device], bool]
-    disabler: Callable[[Device], bool]
 
 
-
-@dataclass()
-class ViCareRequiredKeysMixinWithSet:
-    """Mixin for required keys with setter."""
-
-    value_getter: Callable[[Device], bool]
-    value_setter: Callable[[Device], bool]
-
-
-async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
-    """Migrate old entry."""
-    _LOGGER.debug("Migrating from version %s", config_entry.version)
-
-    _LOGGER.info("Migration to version %s successful", config_entry.version)
-
-    return True
-
-
-async def _async_migrate_entries(
-    hass: HomeAssistant, config_entry: ConfigEntry
+async def async_migrate_entry(
+    hass: HomeAssistant, config_entry: ViCareConfigEntry
 ) -> bool:
     """Migrate old entry."""
-    _LOGGER.debug("Migrating from version %s", config_entry.version)
-    entity_registry = er.async_get(hass)
+    if config_entry.version > 1:
+        return False
 
-    if config_entry.version == 1:
-        devices = hass.data[DOMAIN][config_entry.entry_id][VICARE_DEVICE_CONFIG]
-        if devices is None or len(devices) == 0:
-            return True
-
-        @callback
-        def update_unique_id(entry: er.RegistryEntry) -> dict[str, str] | None:
-            new_unique_id = entry.unique_id.replace(
-                f"{devices[0].getConfig().serial}-",
-                f"{get_unique_device_id(devices[0])}-",
-            )
-            _LOGGER.debug(
-                "Migrating entity '%s' unique_id from '%s' to '%s'",
-                entry.entity_id,
-                entry.unique_id,
-                new_unique_id,
-            )
-            if existing_entity_id := entity_registry.async_get_entity_id(
-                entry.domain, entry.platform, new_unique_id
-            ):
-                _LOGGER.warning(
-                    "Cannot migrate to unique_id '%s', already exists for '%s'",
-                    new_unique_id,
-                    existing_entity_id,
-                )
-                return None
-            return {
-                "new_unique_id": new_unique_id,
-            }
-
-        await er.async_migrate_entries(hass, config_entry.entry_id, update_unique_id)
-        config_entry.version = 2
-
-        return True
+    if config_entry.version == 1 and config_entry.minor_version < 2:
+        _LOGGER.debug("Migrating ViCare config entry from version 1.1 to 1.2")
+        data = {**config_entry.data}
+        data.pop("heating_type", None)
+        hass.config_entries.async_update_entry(config_entry, data=data, minor_version=2)
+        _LOGGER.debug("Migration to version 1.2 successful")
 
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: ViCareConfigEntry) -> bool:
     """Set up from config entry."""
     _LOGGER.debug("Setting up ViCare component")
-
-    hass.data[DOMAIN] = {}
-    hass.data[DOMAIN][entry.entry_id] = {}
-
     try:
-        await hass.async_add_executor_job(setup_vicare_api, hass, entry)
+        entry.runtime_data = await hass.async_add_executor_job(
+            setup_vicare_api, hass, entry
+        )
+    except (PyViCareInvalidConfigurationError, PyViCareInvalidCredentialsError) as err:
+        raise ConfigEntryAuthFailed("Authentication failed") from err
 
-        await _async_migrate_entries(hass, entry)
+    for device in entry.runtime_data.devices:
+        # Migration can be removed in 2025.4.0
+        await async_migrate_devices_and_entities(hass, entry, device)
 
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-        return True
-    except PyViCareInvalidCredentialsError as err:
-        raise ConfigEntryAuthFailed from err
-    except PyViCareRateLimitError as err:
-        raise ConfigEntryNotReady from err
-    except PyViCareInternalServerError as err:
-        raise ConfigEntryNotReady from err
-    except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout) as err:
-        raise ConfigEntryNotReady from err
-
-def vicare_login(hass, entry_data, scan_interval = DEFAULT_SCAN_INTERVAL):
-    """Login via PyVicare API."""
-    vicare_api = PyViCare()
-    vicare_api.setCacheDuration(scan_interval)
-    vicare_api.initWithCredentials(
-        entry_data[CONF_USERNAME],
-        entry_data[CONF_PASSWORD],
-        entry_data[CONF_CLIENT_ID],
-        hass.config.path(STORAGE_DIR, _TOKEN_FILENAME),
-    )
-    return vicare_api
+    return True
 
 
-def setup_vicare_api(hass, entry):
+def setup_vicare_api(hass: HomeAssistant, entry: ViCareConfigEntry) -> ViCareData:
     """Set up PyVicare API."""
-    vicare_api = vicare_login(hass, entry.data)
-    scan_interval = max(DEFAULT_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL * len(vicare_api.devices))
+    client = login(hass, entry.data)
 
-    # Premium subscription allows 3000 vs 1450 API calls per day
-    if entry.data.get(CONF_PREMIUM):
-        scan_interval = scan_interval/2
+    device_config_list = get_supported_devices(client.devices)
 
-    _LOGGER.info(
-         "Setting up API with scan interval %i seconds.", scan_interval
-    )
+    # increase cache duration to fit rate limit to number of devices
+    if (number_of_devices := len(device_config_list)) > 1:
+        cache_duration = DEFAULT_CACHE_DURATION * number_of_devices
+        _LOGGER.debug(
+            "Found %s devices, adjusting cache duration to %s",
+            number_of_devices,
+            cache_duration,
+        )
+        client = login(hass, entry.data, cache_duration)
+        device_config_list = get_supported_devices(client.devices)
 
-    vicare_api = vicare_login(hass, entry.data, scan_interval)
-
-    for device in vicare_api.devices:
-        _LOGGER.info(
+    for device in device_config_list:
+        _LOGGER.debug(
             "Found device: %s (online: %s)", device.getModel(), str(device.isOnline())
         )
-        device.service._PyViCareCachedService__cacheDuration = DEFAULT_SCAN_INTERVAL * len(vicare_api.devices)
+
+    devices = [
+        ViCareDevice(config=device_config, api=device_config.asAutoDetectDevice())
+        for device_config in device_config_list
+        if bool(device_config.isOnline())
+    ]
+    return ViCareData(client=client, devices=devices)
 
 
-    hass.data[DOMAIN][entry.entry_id][VICARE_DEVICE_CONFIG] = vicare_api.devices
-
-
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: ViCareConfigEntry) -> bool:
     """Unload ViCare config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+
     with suppress(FileNotFoundError):
         await hass.async_add_executor_job(
-            os.remove, hass.config.path(STORAGE_DIR, _TOKEN_FILENAME)
+            os.remove, hass.config.path(STORAGE_DIR, VICARE_TOKEN_FILENAME)
         )
 
     return unload_ok
+
+
+async def async_migrate_devices_and_entities(
+    hass: HomeAssistant, entry: ViCareConfigEntry, device: ViCareDevice
+) -> None:
+    """Migrate old entry."""
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+
+    gateway_serial: str = device.config.getConfig().serial
+    device_id = device.config.getId()
+    device_serial: str | None = await hass.async_add_executor_job(
+        get_device_serial, device.api
+    )
+    device_model = device.config.getModel()
+
+    old_identifier = gateway_serial
+    new_identifier = (
+        f"{gateway_serial}_{device_serial if device_serial is not None else device_id}"
+    )
+
+    # Migrate devices
+    for device_entry in dr.async_entries_for_config_entry(
+        device_registry, entry.entry_id
+    ):
+        if (
+            device_entry.identifiers == {(DOMAIN, old_identifier)}
+            and device_entry.model == device_model
+        ):
+            _LOGGER.debug(
+                "Migrating device %s to new identifier %s",
+                device_entry.name,
+                new_identifier,
+            )
+            device_registry.async_update_device(
+                device_entry.id,
+                serial_number=device_serial,
+                new_identifiers={(DOMAIN, new_identifier)},
+            )
+
+            # Migrate entities
+            for entity_entry in er.async_entries_for_device(
+                entity_registry, device_entry.id, True
+            ):
+                if entity_entry.unique_id.startswith(new_identifier):
+                    # already correct, nothing to do
+                    continue
+                unique_id_parts = entity_entry.unique_id.split("-")
+                # replace old prefix `<gateway-serial>`
+                # with `<gateways-serial>_<device-serial>`
+                unique_id_parts[0] = new_identifier
+                # convert climate entity unique id
+                # from `<device_identifier>-<circuit_no>`
+                # to `<device_identifier>-heating-<circuit_no>`
+                if entity_entry.domain == CLIMATE_DOMAIN:
+                    unique_id_parts[len(unique_id_parts) - 1] = (
+                        f"{entity_entry.translation_key}-"
+                        f"{unique_id_parts[len(unique_id_parts) - 1]}"
+                    )
+                entity_new_unique_id = "-".join(unique_id_parts)
+
+                _LOGGER.debug(
+                    "Migrating entity %s to new unique id %s",
+                    entity_entry.name,
+                    entity_new_unique_id,
+                )
+                entity_registry.async_update_entity(
+                    entity_id=entity_entry.entity_id, new_unique_id=entity_new_unique_id
+                )
+
+
+def get_supported_devices(
+    devices: list[PyViCareDeviceConfig],
+) -> list[PyViCareDeviceConfig]:
+    """Remove unsupported devices from the list."""
+    return [
+        device_config
+        for device_config in devices
+        if device_config.getModel() not in UNSUPPORTED_DEVICES
+    ]
