@@ -12,7 +12,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DEFAULT_NAME
 
-SCAN_INTERVAL = timedelta(seconds=5)
+SCAN_INTERVAL = timedelta(seconds=120)
 
 
 async def async_setup_entry(
