@@ -1,0 +1,9 @@
+{
+  "domain": "hello_world",
+  "name": "Hello World",
+  "version": "1.0.0",
+  "config_flow": true,
+  "documentation": "https://example.com",
+  "requirements": [],
+  "codeowners": []
+}

@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Hello World",
+        "description": "Set up the Hello World integration."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Only a single Hello World configuration is allowed."
+    }
+  }
+}
