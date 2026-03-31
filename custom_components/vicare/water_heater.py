@@ -124,7 +124,7 @@ class ViCareWater(WaterHeaterEntity):
                 self._max_temp = self._api.getDomesticHotWaterMaxTemperature()
             if not self._max_temp:
                 self._max_temp = VICARE_TEMP_WATER_MAX
-    
+
         except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout):
             _LOGGER.error("Unable to retrieve data from ViCare server")
         except PyViCareRateLimitError as limit_exception:

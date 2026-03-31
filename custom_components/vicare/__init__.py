@@ -154,13 +154,13 @@ def setup_vicare_api(hass, entry):
     scan_interval = max(DEFAULT_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL * len(vicare_api.devices))
 
     # Premium subscription allows 3000 vs 1450 API calls per day
-    if CONF_PREMIUM in entry.data and entry.data[CONF_PREMIUM]:
+    if entry.data.get(CONF_PREMIUM):
         scan_interval = scan_interval/2
-    
+
     _LOGGER.info(
          "Setting up API with scan interval %i seconds.", scan_interval
     )
-   
+
     vicare_api = vicare_login(hass, entry.data, scan_interval)
 
     for device in vicare_api.devices:

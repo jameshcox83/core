@@ -55,10 +55,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_auth"
             except PyViCareInternalServerError as err:
                 errors["base"] = "server_error"
-                description_placeholders = {"error": str(err)}   
+                description_placeholders = {"error": str(err)}
             except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout) as err:
                 errors["base"] = "cannot_connect"
-                description_placeholders = {"error": str(err)}  
+                description_placeholders = {"error": str(err)}
             except PyViCareRateLimitError as err:
                 errors["base"] = "too_many_attempts"
                 description_placeholders = {"error": str(err)}

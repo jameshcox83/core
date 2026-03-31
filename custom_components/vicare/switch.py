@@ -129,7 +129,7 @@ class ViCareSwitch(SwitchEntity):
         return self._state
 
     def update(self):
-        """update internal state"""
+        """Update internal state"""
         now = datetime.datetime.utcnow()
         """we have identified that the API does not directly sync the represented state, therefore we want to keep
         an assumed state for a couple of seconds - so lets ignore an update

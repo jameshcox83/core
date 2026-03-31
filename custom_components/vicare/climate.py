@@ -144,7 +144,7 @@ async def async_setup_entry(
             )
             entities.append(entity)
 
-            
+
 
     platform = entity_platform.async_get_current_platform()
 
@@ -258,7 +258,7 @@ class ViCareClimate(ClimateEntity):
                 self._current_stepping = self._circuit.getActiveProgramStepping()
             if not self._current_stepping:
                 self._current_stepping = PRECISION_HALVES
-            
+
             with suppress(PyViCareNotSupportedFeatureError):
                 self._current_program = self._circuit.getActiveProgram()
 
